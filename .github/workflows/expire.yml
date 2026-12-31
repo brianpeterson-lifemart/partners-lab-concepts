@@ -1,0 +1,57 @@
+# Takes the site down on/after the expiry date by replacing the whole repo history with a single "expired" page.
+# Runs daily; does nothing before the date or once already expired. Run manually with dry_run=true to test.
+name: Expire site
+on:
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Test: pushes the expired page to a throwaway branch instead of main"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pages: write
+env:
+  EXPIRES_AT: "2027-01-07T00:00:00Z"
+jobs:
+  expire:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take the site down
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY" != "true" ]; then
+            if [ "$(date -u +%s)" -lt "$(date -u -d "$EXPIRES_AT" +%s)" ]; then echo "Not expired yet."; exit 0; fi
+            if [ ! -d docs/_enc ]; then echo "Already expired."; exit 0; fi
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan expired
+          git rm -rf -q . 
+          mkdir docs && touch docs/.nojekyll
+          cat > docs/index.html <<'HTML'
+          <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Expired</title>
+          <style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#fafbfc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0b1424;text-align:center}p{color:#5d6778}</style></head>
+          <body><div><h1>This link has expired</h1><p>These design concepts were shared for a limited time.</p></div></body></html>
+          HTML
+          sed -i 's/^          //' docs/index.html
+          # A self-removing service worker, so browsers that unlocked the site earlier drop their stored key and see the expired page.
+          cat > docs/sw.js <<'JS'
+          self.addEventListener("install", () => self.skipWaiting());
+          self.addEventListener("activate", (e) => e.waitUntil((async () => {
+            indexedDB.deleteDatabase("lab-gate");
+            await self.registration.unregister();
+            for (const c of await self.clients.matchAll({ type: "window" })) c.navigate(c.url);
+          })()));
+          JS
+          sed -i 's/^          //' docs/sw.js
+          echo "Expired design concepts. Nothing here." > README.md
+          git add -A && git commit -q -m "Expire: remove the shared concepts"
+          if [ "$DRY" = "true" ]; then git push -f origin HEAD:refs/heads/expire-test; echo "DRY RUN: pushed to expire-test, main untouched."; exit 0; fi
+          git push -f origin HEAD:refs/heads/main
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" || echo "Pages rebuild request failed (the push should still trigger one)."
